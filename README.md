@@ -76,7 +76,3 @@ The tunnel auto-retries up to 3 times, but if it still fails:
 
 - Signing: [zsign](https://github.com/zhlynn/zsign) (MIT License)
 - Device communication: [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) (GPL 3.0)
-
-## License
-
-GPL 3.0
