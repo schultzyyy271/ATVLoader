@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ATVLoader v1.0 — sideload apps to Apple TV from Windows"""
+"""ATVLoader v1.1 — sideload apps to Apple TV from Windows"""
 
 import asyncio
 import builtins
@@ -22,6 +22,17 @@ from tkinter import filedialog, messagebox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("ATVLoader")
+
+# -- admin check --
+def is_admin():
+    """Check if running with admin privileges (Windows)."""
+    if platform.system() != "Windows":
+        return os.geteuid() == 0 if hasattr(os, 'geteuid') else True
+    try:
+        import ctypes
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+    except Exception:
+        return False
 
 # -- async helpers --
 _bg_loop = None
@@ -209,8 +220,30 @@ def pair_device(device, pin_callback=None, progress_callback=None):
         return False, f"Pairing error: {e}"
 
 # -- tunnel (pymobiledevice3 cli) --
-def start_tunnel(udid=None, progress_callback=None):
-    """Start wifi tunnel. Returns (ok, msg, process, address, port)."""
+def _kill_stale_tunnels():
+    """Kill any leftover pymobiledevice3 tunnel processes."""
+    try:
+        if platform.system() == "Windows":
+            # find and kill any pymobiledevice3 processes holding tunnels
+            result = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq python.exe", "/FO", "CSV"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            # also try killing via wmic for pymobiledevice3 specifically
+            subprocess.run(
+                ["taskkill", "/F", "/FI", "WINDOWTITLE eq pymobiledevice3*"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            subprocess.run(["pkill", "-f", "pymobiledevice3.*start-tunnel"],
+                           capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+def _start_tunnel_once(udid=None, progress_callback=None):
+    """Single tunnel attempt. Returns (ok, msg, process, address, port)."""
     python = get_python()
     cmd = [python, "-m", "pymobiledevice3", "remote", "start-tunnel", "-t", "wifi", "--script-mode"]
 
@@ -263,6 +296,12 @@ def start_tunnel(udid=None, progress_callback=None):
                     rsd_port = int(clean.split("RSD Port:")[1].strip())
                 except ValueError:
                     pass
+            elif "QUIC protocol error" in clean or "quic" in clean.lower():
+                if progress_callback:
+                    progress_callback("QUIC protocol error — will retry...")
+                try: proc.terminate()
+                except: pass
+                return False, "QUIC protocol error", None, None, None
             elif "ERROR" in clean or "error" in clean.lower() or "Traceback" in clean:
                 continue
             elif "tunnel created" in clean.lower():
@@ -288,10 +327,38 @@ def start_tunnel(udid=None, progress_callback=None):
             return False, f"Tunnel exited: {remaining[:200]}", None, None, None
         else:
             proc.terminate()
-            return False, "Tunnel timed out (60s) — run as admin", None, None, None
+            return False, "Tunnel timed out (60s) — make sure you run as admin and Apple TV is paired", None, None, None
 
     except Exception as e:
         return False, f"Tunnel error: {e}", None, None, None
+
+def start_tunnel(udid=None, max_retries=3, progress_callback=None):
+    """Start tunnel with auto-retry. Kills stale processes and retries on failure."""
+    for attempt in range(1, max_retries + 1):
+        if attempt > 1:
+            if progress_callback:
+                progress_callback(f"Retry {attempt}/{max_retries} — killing stale processes and waiting...")
+            _kill_stale_tunnels()
+            time.sleep(3)
+
+        if progress_callback:
+            if attempt == 1:
+                progress_callback("Starting tunnel...")
+            else:
+                progress_callback(f"Attempt {attempt}/{max_retries}...")
+
+        ok, msg, proc, addr, port = _start_tunnel_once(udid=udid, progress_callback=progress_callback)
+        if ok:
+            return ok, msg, proc, addr, port
+
+        if progress_callback:
+            progress_callback(f"Attempt {attempt} failed: {msg}")
+
+        # don't retry on non-transient errors
+        if "not found" in msg.lower() or "not installed" in msg.lower():
+            return ok, msg, proc, addr, port
+
+    return False, f"Tunnel failed after {max_retries} attempts. Re-pair your Apple TV and try again.", None, None, None
 
 # -- install --
 def install_ipa(ipa_path, rsd_address, rsd_port, progress_callback=None):
@@ -471,7 +538,7 @@ class ATVLoaderApp(ctk.CTk):
         ctk.CTkLabel(hdr, text="ATVLoader", font=("Segoe UI", 28, "bold"), text_color=C["text"]).pack(side="left")
         ctk.CTkLabel(hdr, text="  Windows → Apple TV  •  No Xcode  •  No BS",
                      font=("Segoe UI", 12), text_color=C["dim"]).pack(side="left", padx=(8,0), pady=(8,0))
-        ctk.CTkLabel(hdr, text="v1.0", font=("JetBrains Mono", 11), text_color=C["muted"]).pack(side="right")
+        ctk.CTkLabel(hdr, text="v1.1", font=("JetBrains Mono", 11), text_color=C["muted"]).pack(side="right")
 
         self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent",
                                              scrollbar_button_color=C["border"], scrollbar_button_hover_color=C["dim"])
@@ -535,8 +602,8 @@ class ATVLoaderApp(ctk.CTk):
     def _s3(self):
         self.step3 = StepCard(self.scroll, 3, "Connect Apple TV"); self.step3.pack(fill="x", pady=(0,8))
         ctk.CTkLabel(self.step3.content,
-                     text="Apple TV must be on same network. First-time: Settings → Remotes and Devices → Remote App and Devices",
-                     font=("Segoe UI",11), text_color=C["dim"], justify="left", anchor="w").pack(fill="x", pady=(4,8))
+                     text="Pair every session (Scan → Pair → Tunnel). Apple TV: Settings → Remotes and Devices → Remote App and Devices",
+                     font=("Segoe UI",11), text_color=C["dim"], justify="left", anchor="w", wraplength=650).pack(fill="x", pady=(4,8))
 
         # device dropdown
         sel_row = ctk.CTkFrame(self.step3.content, fg_color="transparent"); sel_row.pack(fill="x", pady=(0,8))
@@ -575,11 +642,16 @@ class ATVLoaderApp(ctk.CTk):
         if not s.zsign_path: self.logp.append("zsign not found — place zsign.exe in app folder", "warning")
         else: self.logp.append(f"zsign: {s.zsign_path}")
         try: import pymobiledevice3; self.logp.append("pymobiledevice3 OK")
-        except: self.logp.append("pymobiledevice3 missing", "error")
+        except: self.logp.append("pymobiledevice3 missing — run SETUP_DEPS.bat", "error")
         try: from zeroconf import Zeroconf; self.logp.append("zeroconf OK")
         except: self.logp.append("zeroconf missing", "warning")
         self.logp.append(f"Platform: {platform.system()}")
-        self.logp.append("Run as admin for tunnel step. Everything runs locally.")
+        if is_admin():
+            self.logp.append("Running as Administrator ✓", "success")
+        else:
+            self.logp.append("NOT running as admin — tunnel step will fail! Restart as admin.", "warning")
+        self.logp.append("Pair every session: Scan → Pair → Tunnel → Install.")
+        self.logp.append("Everything runs locally — no external servers.")
 
     def _t(self, fn, *a): threading.Thread(target=fn, args=a, daemon=True).start()
     def _l(self, m, lv="info"): self.after(0, lambda: self.logp.append(m, lv))
@@ -674,6 +746,11 @@ class ATVLoaderApp(ctk.CTk):
 
     # ── tunnel ──
     def _tunnel(self):
+        if not is_admin():
+            messagebox.showwarning("Admin Required",
+                "Tunnel requires Administrator privileges.\n\n"
+                "Close ATVLoader, right-click the .exe, and select 'Run as administrator'.")
+            return
         self.tun_b.configure(state="disabled", text="Starting...")
         dev = self.app_state.selected_device
         def do():
