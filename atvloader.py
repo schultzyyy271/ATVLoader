@@ -6,6 +6,7 @@ import builtins
 import logging
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -164,6 +165,43 @@ def discover_apple_tvs(timeout=8.0, progress_callback=None):
     if progress_callback: progress_callback(f"Found {len(devices)} device(s)")
     return devices
 
+# -- pairing records --
+# Returned by start_tunnel when the stored pairing record is too old to work
+# over Bonjour (created before pymobiledevice3 started recording altIRK).
+STALE_PAIRING = "stale-pairing-record"
+
+def _pairing_records_dir():
+    """Folder where pymobiledevice3 keeps its remote pairing records."""
+    return Path.home() / ".pymobiledevice3"
+
+def clear_stale_pair_records(identifier=None):
+    """Delete remote pairing records that predate altIRK support.
+
+    Those records cannot be matched over Bonjour, so `start-tunnel` fails with
+    "Device is not connected". Only records missing the ``peer_alt_irk`` key are
+    removed, so valid pairings (ours or other devices') are preserved.
+    """
+    base = _pairing_records_dir()
+    if not base.is_dir():
+        return 0
+    pattern = f"remote_{identifier}.plist" if identifier else "remote_*.plist"
+    removed = 0
+    for record in base.glob(pattern):
+        try:
+            data = plistlib.loads(record.read_bytes())
+        except Exception as e:
+            log.warning(f"Could not read pairing record {record.name}: {e}")
+            continue
+        if data.get("peer_alt_irk"):
+            continue
+        try:
+            record.unlink()
+            removed += 1
+            log.info(f"Removed outdated pairing record: {record.name}")
+        except Exception as e:
+            log.warning(f"Could not remove pairing record {record.name}: {e}")
+    return removed
+
 # -- pairing --
 async def _pair_device(ip, port, identifier, pin_callback=None, progress_callback=None):
     from pymobiledevice3.remote.tunnel_service import create_core_device_service_using_remotepairing_manual_pairing
@@ -214,6 +252,10 @@ async def _pair_device(ip, port, identifier, pin_callback=None, progress_callbac
 
 def pair_device(device, pin_callback=None, progress_callback=None):
     try:
+        # drop records created before altIRK support so pairing works over Bonjour
+        removed = clear_stale_pair_records()
+        if removed and progress_callback:
+            progress_callback(f"Removed {removed} outdated pairing record(s)")
         return run_async(_pair_device(device.address, device.port, device.identifier,
                                       pin_callback=pin_callback, progress_callback=progress_callback), timeout=120)
     except Exception as e:
@@ -296,6 +338,12 @@ def _start_tunnel_once(udid=None, progress_callback=None):
                     rsd_port = int(clean.split("RSD Port:")[1].strip())
                 except ValueError:
                     pass
+            elif "predates altirk" in clean.lower():
+                if progress_callback:
+                    progress_callback("Outdated pairing record (no altIRK) detected")
+                try: proc.terminate()
+                except Exception: pass
+                return False, STALE_PAIRING, None, None, None
             elif "QUIC protocol error" in clean or "quic" in clean.lower():
                 if progress_callback:
                     progress_callback("QUIC protocol error — will retry...")
@@ -354,8 +402,8 @@ def start_tunnel(udid=None, max_retries=3, progress_callback=None):
         if progress_callback:
             progress_callback(f"Attempt {attempt} failed: {msg}")
 
-        # don't retry on non-transient errors
-        if "not found" in msg.lower() or "not installed" in msg.lower():
+        # don't retry on errors that a retry cannot fix
+        if msg == STALE_PAIRING or "not found" in msg.lower() or "not installed" in msg.lower():
             return ok, msg, proc, addr, port
 
     return False, f"Tunnel failed after {max_retries} attempts. Re-pair your Apple TV and try again.", None, None, None
@@ -721,21 +769,28 @@ class ATVLoaderApp(ctk.CTk):
         self._t(do)
 
     # ── pair ──
+    def _ask_pin(self):
+        """Show the PIN dialog on the UI thread and block the worker until answered."""
+        pin_result = [None]
+        pin_event = threading.Event()
+
+        def show():
+            dialog = PinDialog(self)
+            pin_result[0] = dialog.get_pin()
+            pin_event.set()
+
+        self.after(0, show)
+        pin_event.wait(120)
+        return pin_result[0]
+
     def _pair(self):
         dev = self.app_state.selected_device
         if not dev: return messagebox.showwarning("No device", "Scan for devices first")
         self.pair_b.configure(state="disabled", text="Pairing...")
 
-        pin_result = [None]; pin_event = threading.Event()
-        def ask_pin():
-            def show():
-                d = PinDialog(self); pin_result[0] = d.get_pin(); pin_event.set()
-            self.after(0, show); pin_event.wait(120)
-            return pin_result[0]
-
         def do():
             self._l(f"Pairing with {dev.name}...")
-            ok, msg = pair_device(dev, pin_callback=ask_pin, progress_callback=self._l)
+            ok, msg = pair_device(dev, pin_callback=self._ask_pin, progress_callback=self._l)
             if ok:
                 self._l(msg, "success"); dev.paired = True
                 self.after(0, lambda: self.pair_b.configure(state="normal", text="Paired ✓", fg_color=C["ok"]))
@@ -758,6 +813,27 @@ class ATVLoaderApp(ctk.CTk):
             # pass udid to skip device selection prompt
             udid = dev.identifier if dev else None
             ok, msg, proc, addr, port = start_tunnel(udid=udid, progress_callback=self._l)
+
+            # Auto-heal pairing records created before altIRK support: they
+            # cannot be matched over Bonjour and make the tunnel fail.
+            if not ok and msg == STALE_PAIRING:
+                self._l("Outdated pairing record found — repairing automatically...", "warning")
+                if dev:
+                    self._l("Your Apple TV will show a PIN. Enter it to re-pair.", "warning")
+                    ok_pair, msg_pair = pair_device(dev, pin_callback=self._ask_pin,
+                                                    progress_callback=self._l)
+                    if ok_pair:
+                        dev.paired = True
+                        self._l(f"{msg_pair} Retrying tunnel...", "success")
+                        ok, msg, proc, addr, port = start_tunnel(udid=udid, progress_callback=self._l)
+                    else:
+                        msg = f"Re-pairing failed: {msg_pair}"
+                else:
+                    removed = clear_stale_pair_records()
+                    self._l(f"Removed {removed} outdated pairing record(s). "
+                            "Scan and Pair again, then Start Tunnel.", "warning")
+                    msg = "No device selected for automatic re-pairing"
+
             if ok:
                 self.app_state.tunnel_proc = proc
                 self.app_state.rsd_address = addr
